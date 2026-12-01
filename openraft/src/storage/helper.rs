@@ -168,6 +168,7 @@ where
 
             // -- volatile fields: they are not persisted.
             server_state: Default::default(),
+            leader_resigned: Default::default(),
             accepted: Default::default(),
             io_state,
             purge_upto: last_purged_log_id,

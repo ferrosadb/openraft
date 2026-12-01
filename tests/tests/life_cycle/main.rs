@@ -14,5 +14,6 @@ mod t50_follower_restart_does_not_interrupt;
 mod t50_leader_restart_clears_state;
 mod t50_single_follower_restart;
 mod t50_single_leader_restart_re_apply_logs;
+mod t90_check_quorum_steps_leader_down;
 mod t90_issue_607_single_restart;
 mod t90_issue_920_non_voter_leader_restart;

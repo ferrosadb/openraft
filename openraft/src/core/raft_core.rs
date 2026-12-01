@@ -683,6 +683,12 @@ where
             return None;
         }
 
+        // A resigned leader (CheckQuorum step-down) is not a leader any more and knows of no
+        // other one yet.
+        if self.engine.state.leader_resigned {
+            return None;
+        }
+
         // Safe unwrap(): vote that is committed has to already have voted for some node.
         let id = vote.leader_id().voted_for().unwrap();
 
@@ -1677,9 +1683,11 @@ where
                 election_timeout_max_ms = cq.election_timeout_max_ms,
                 "CheckQuorum: leader has lost quorum contact, stepping down (ADR-012, Ongaro §6.4)",
             );
-            // Surrender lease and step down. The engine's vote handler will
-            // re-evaluate server state (Leader → Follower) on next state read.
-            self.engine.leader_step_down();
+            // Demote to Follower at the *current* term and surrender the lease.
+            // `leader_step_down()` is not usable here: it is upstream's "step down once a
+            // membership without this node is committed" path, which re-evaluates straight back
+            // to Leader while this node is still a voter.
+            self.engine.check_quorum_step_down();
         }
     }
 
@@ -2107,6 +2115,8 @@ mod log_read_shortfall_tests {
     /// changed to reject inverted ranges, this test fails loudly rather than
     /// leaving the guard above as silently dead code.
     #[test]
+    // The inverted range is the point of the test, not a bug in it.
+    #[allow(clippy::reversed_empty_ranges)]
     fn check_range_matches_entries_lets_an_inverted_range_through() {
         let entries: Vec<<UTConfig as crate::RaftTypeConfig>::Entry> = vec![];
 
