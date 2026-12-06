@@ -42,4 +42,13 @@ where C: RaftTypeConfig
     pub fn elect(&self, enabled: bool) {
         self.raft_inner.runtime_config.enable_elect.store(enabled, Ordering::Relaxed);
     }
+
+    /// Whether election on leader-lease timeout is enabled, as last set by [`Self::elect`]
+    /// or `Config::enable_elect`.
+    ///
+    /// `Trigger::elect()` ignores this switch. A caller that triggers elections itself reads it
+    /// here so it does not campaign on a node whose elections were turned off.
+    pub fn elect_enabled(&self) -> bool {
+        self.raft_inner.runtime_config.elect_enabled()
+    }
 }

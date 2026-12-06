@@ -163,6 +163,29 @@ fn test_config_enable_elect() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The runtime election switch starts from `Config::enable_elect` and reads back
+/// whatever was last stored, so a caller can see whether tick elections are on.
+#[test]
+fn test_runtime_config_elect_enabled_reads_the_switch() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    use crate::config::RuntimeConfig;
+
+    let on = RuntimeConfig::new(&Config::build(&["foo"])?);
+    assert!(on.elect_enabled(), "default config starts with elections on");
+
+    let off = RuntimeConfig::new(&Config::build(&["foo", "--enable-elect=false"])?);
+    assert!(!off.elect_enabled(), "--enable-elect=false starts with elections off");
+
+    off.enable_elect.store(true, Ordering::Relaxed);
+    assert!(off.elect_enabled(), "reads the switch after it is turned on");
+
+    on.enable_elect.store(false, Ordering::Relaxed);
+    assert!(!on.elect_enabled(), "reads the switch after it is turned off");
+
+    Ok(())
+}
+
 /// W3.1 — `enable_pre_vote` is a Config field, default off (upstream-compatible),
 /// settable via CLI / clap.
 #[test]

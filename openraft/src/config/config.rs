@@ -3,6 +3,7 @@
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyerror::AnyError;
@@ -290,6 +291,14 @@ impl RuntimeConfig {
             enable_heartbeat: AtomicBool::from(config.enable_heartbeat),
             enable_elect: AtomicBool::from(config.enable_elect),
         }
+    }
+
+    /// Whether a follower may start an election when its leader lease times out.
+    ///
+    /// This is the switch `RuntimeConfigHandle::elect()` sets. `Trigger::elect()` does not
+    /// consult it, so a caller that triggers elections itself reads it here to honour it.
+    pub(crate) fn elect_enabled(&self) -> bool {
+        self.enable_elect.load(Ordering::Relaxed)
     }
 }
 
