@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use futures::prelude::*;
@@ -8,6 +9,7 @@ use openraft::CommittedLeaderId;
 use openraft::Config;
 use openraft::LogId;
 use openraft::SnapshotPolicy;
+use openraft_memstore::BlockOperation;
 use openraft_memstore::ClientRequest;
 use openraft_memstore::IntoMemClientRequest;
 use openraft_memstore::TypeConfig;
@@ -92,6 +94,61 @@ async fn client_write_ff() -> Result<()> {
     let resp_rx = n0.client_write_ff(ClientRequest::make_request("foo", 3)).await?;
     let got: ClientWriteResponse<TypeConfig> = resp_rx.await??;
     assert_eq!(Some("request-2"), got.response().0.as_deref());
+
+    Ok(())
+}
+
+/// Client writes that queue up while the leader is busy with a log IO are appended together, so
+/// one log IO (one fsync) covers the whole queue instead of one IO per write.
+///
+/// - single-node cluster; every log append is delayed 50 ms, standing in for a slow fsync;
+/// - submit N writes back to back, without waiting for any response;
+/// - every write gets its own response, at consecutive log indexes in submission order;
+/// - the leader served the N writes with far fewer than N appends.
+#[async_entry::test(worker_threads = 4, init = "init_default_ut_tracing()", tracing_span = "debug")]
+async fn queued_client_writes_share_one_log_append() -> Result<()> {
+    const N: u64 = 32;
+
+    let config = Arc::new(
+        Config {
+            enable_tick: false,
+            ..Default::default()
+        }
+        .validate()?,
+    );
+
+    let mut router = RaftRouter::new(config.clone());
+    let log_index = router.new_cluster(btreeset! {0}, btreeset! {}).await?;
+
+    let n0 = router.get_raft_handle(&0)?;
+    let (log_store, _sm) = router.get_storage_handle(&0)?;
+    let store = log_store.storage().await.clone();
+
+    store.set_blocking(BlockOperation::AppendLog, Duration::from_millis(50));
+    let appends_before = store.append_calls();
+
+    let mut pending = Vec::new();
+    for i in 0..N {
+        pending.push(n0.client_write_ff(ClientRequest::make_request(format!("c{i}"), 1)).await?);
+    }
+
+    let mut indexes = Vec::new();
+    for rx in pending {
+        let resp: ClientWriteResponse<TypeConfig> = rx.await??;
+        indexes.push(resp.log_id.index);
+    }
+
+    let want: Vec<u64> = (log_index + 1..=log_index + N).collect();
+    assert_eq!(
+        want, indexes,
+        "each write answered once, at consecutive indexes in submission order"
+    );
+
+    let appends = store.append_calls() - appends_before;
+    assert!(
+        appends <= N / 4,
+        "{N} queued client writes took {appends} log appends; queued writes must share one append"
+    );
 
     Ok(())
 }
