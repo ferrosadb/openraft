@@ -102,7 +102,8 @@ async fn client_write_ff() -> Result<()> {
 /// one log IO (one fsync) covers the whole queue instead of one IO per write.
 ///
 /// - single-node cluster; every log append is delayed 50 ms, standing in for a slow fsync;
-/// - submit N writes back to back, without waiting for any response;
+/// - submit N writes back to back, without waiting for any response, then a state read;
+/// - the state read, which ends the batch, is answered;
 /// - every write gets its own response, at consecutive log indexes in submission order;
 /// - the leader served the N writes with far fewer than N appends.
 #[async_entry::test(worker_threads = 4, init = "init_default_ut_tracing()", tracing_span = "debug")]
@@ -131,6 +132,11 @@ async fn queued_client_writes_share_one_log_append() -> Result<()> {
     for i in 0..N {
         pending.push(n0.client_write_ff(ClientRequest::make_request(format!("c{i}"), 1)).await?);
     }
+
+    // A request queued behind the writes ends their batch; it must still be answered.
+    tokio::time::timeout(Duration::from_secs(5), n0.with_raft_state(|_st| ()))
+        .await
+        .map_err(|_| anyhow::anyhow!("a request queued behind a batch of writes was never handled"))??;
 
     let mut indexes = Vec::new();
     for rx in pending {

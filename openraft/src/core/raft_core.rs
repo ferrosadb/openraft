@@ -207,6 +207,12 @@ where
     pub(crate) tx_api: mpsc::UnboundedSender<RaftMsg<C>>,
     pub(crate) rx_api: mpsc::UnboundedReceiver<RaftMsg<C>>,
 
+    /// The message that ended the last client-write batch: taken from `rx_api`
+    /// but not handled yet. It is handled before anything else is read from
+    /// `rx_api`, and only after the batch's commands ran, so every message sees
+    /// the same state it would have seen without batching.
+    pub(crate) deferred_api_msg: Option<RaftMsg<C>>,
+
     /// A Sender to send callback by other components to [`RaftCore`], when an action is finished,
     /// such as flushing log to disk, or applying log entries to state machine.
     pub(crate) tx_notify: mpsc::UnboundedSender<Notify<C>>,
@@ -559,9 +565,14 @@ where
     ///
     /// The batch stops at the first queued message that is not a client write, at
     /// [`MAX_CLIENT_WRITE_BATCH`] writes, or when the queue is empty. A message that stops the
-    /// batch is returned so the caller handles it next: no message is dropped or reordered,
-    /// because every write in the batch was queued before it.
-    fn take_client_write_batch(&mut self, app_data: C::D, tx: ResponderOf<C>) -> Option<RaftMsg<C>> {
+    /// batch goes to `deferred_api_msg`, which is handled before anything else is read from
+    /// `rx_api` and after the batch's commands ran: no message is dropped or reordered, and none
+    /// sees a state it would not have seen without batching.
+    fn take_client_write_batch(&mut self, app_data: C::D, tx: ResponderOf<C>) {
+        assert!(
+            self.deferred_api_msg.is_none(),
+            "a deferred RaftMsg must be handled before the next batch, or it would be lost"
+        );
         let mut writes = vec![(C::Entry::from_app_data(app_data), Some(tx))];
 
         while writes.len() < MAX_CLIENT_WRITE_BATCH {
@@ -570,8 +581,8 @@ where
                     writes.push((C::Entry::from_app_data(app_data), Some(tx)));
                 }
                 Ok(other) => {
-                    self.write_entries(writes);
-                    return Some(other);
+                    self.deferred_api_msg = Some(other);
+                    break;
                 }
                 // A closed channel is reported by the caller's next `recv`/`try_recv`, which
                 // returns `Fatal::Stopped`; the writes taken so far are still appended.
@@ -581,7 +592,16 @@ where
 
         tracing::debug!(batch = writes.len(), "append a batch of queued client writes");
         self.write_entries(writes);
-        None
+    }
+
+    /// Handle the message that ended the last client-write batch, if any, then run the commands
+    /// it produced.
+    async fn handle_deferred_api_msg(&mut self) -> Result<(), StorageError<C::NodeId>> {
+        if let Some(msg) = self.deferred_api_msg.take() {
+            self.handle_one_api_msg(msg).await;
+            self.run_engine_commands().await?;
+        }
+        Ok(())
     }
 
     /// Send a heartbeat message to every followers/learners.
@@ -1074,7 +1094,12 @@ where
     /// If the input channel is closed, it returns `Fatal::Stopped`.
     async fn process_raft_msg(&mut self, at_most: u64) -> Result<u64, Fatal<C::NodeId>> {
         for i in 0..at_most {
-            let res = self.rx_api.try_recv();
+            // The message that ended a client-write batch was queued before anything still in
+            // `rx_api`.
+            let res = match self.deferred_api_msg.take() {
+                Some(msg) => Ok(msg),
+                None => self.rx_api.try_recv(),
+            };
             let msg = match res {
                 Ok(msg) => msg,
                 Err(e) => match e {
@@ -1097,6 +1122,10 @@ where
 
             self.run_engine_commands().await?;
         }
+
+        // The budget can run out right after a batch; the message that ended it must not wait
+        // for the next wake-up of the loop.
+        self.handle_deferred_api_msg().await?;
 
         tracing::debug!("at_most({}) reached, there are more queued RaftMsg to process", at_most);
 
@@ -1234,17 +1263,12 @@ where
     pub(crate) async fn handle_api_msg(&mut self, msg: RaftMsg<C>) {
         tracing::debug!("recv from rx_api: {}", msg.summary());
 
-        // Client writes are appended in batches; a message that ends a batch is handled here,
-        // right after the batch it followed.
-        let msg = match msg {
-            RaftMsg::ClientWriteRequest { app_data, tx } => match self.take_client_write_batch(app_data, tx) {
-                Some(next) => next,
-                None => return,
-            },
-            other => other,
-        };
-
-        self.handle_one_api_msg(msg).await;
+        // Client writes are appended in batches; a message that ends a batch is deferred to the
+        // next turn (see `deferred_api_msg`).
+        match msg {
+            RaftMsg::ClientWriteRequest { app_data, tx } => self.take_client_write_batch(app_data, tx),
+            other => self.handle_one_api_msg(other).await,
+        }
     }
 
     /// Handle one message from `rx_api`, without batching.
