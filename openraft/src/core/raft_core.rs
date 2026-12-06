@@ -2046,7 +2046,9 @@ where
 /// `apply_to_state_machine` reads `since..end` and then takes
 /// `entries[entries.len() - 1]`. On an empty vec that subtraction underflows:
 ///
-///     index out of bounds: the len is 0 but the index is 18446744073709551615
+/// ```text
+/// index out of bounds: the len is 0 but the index is 18446744073709551615
+/// ```
 ///
 /// which is `0usize - 1`. Observed on a ferrosa node whose raft thread died on
 /// it, leaving the process alive and serving reads with no cluster schema -- a
