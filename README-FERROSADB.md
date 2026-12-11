@@ -78,6 +78,30 @@ contention this caused perpetual replication timeouts in Ferrosa.
 Total surface: ~2300 added lines across `openraft/src/` and `tests/`,
 zero changes to `macros/` or other workspace crates.
 
+### Log flushes off the Raft core loop (branch `fix/sync-off-core-loop`)
+
+`RaftCore` used to await every log flush (`AppendInputEntries`) inside command
+handling, so while a flush ran the node handled no tick, heartbeat, vote or
+replication reply. On a slow disk a healthy leader looked dead and CheckQuorum
+stepped it down. This branch:
+
+- submits appends and reports their flush as `Notify::LogFlushed`; the leader
+  counts its own entries toward the quorum only on that event;
+- holds a successful AppendEntries reply until the entries it claims (the
+  request's last log id, not the follower's whole log) are on disk, aside from
+  the command queue so it never delays another reply (`core::log_flush`
+  tracks the durable index per truncation epoch; a held reply for a truncated
+  entry is dropped, never sent);
+- sends heartbeats from a per-target worker on its own connection, also while
+  data is in flight, so a heartbeat never waits behind an append that is
+  waiting for the follower's fsync (upstream 0.10 has a separate heartbeat
+  worker too).
+
+`SaveVote` is still awaited inline: votes change only during elections.
+Behaviour change: a single-voter leader commits after its flush event, so a
+second membership change submitted before that is rejected as "already
+undergoing a configuration change" (as in any multi-voter cluster).
+
 ## Maintenance commitment
 
 We maintain this fork for the duration of Ferrosa's production lifetime.

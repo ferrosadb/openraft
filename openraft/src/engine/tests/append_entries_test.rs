@@ -302,3 +302,73 @@ fn test_append_entries_conflict() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// The reply's condition after `handle_append_entries`, or `None` if no reply.
+fn reply_condition(eng: &mut Engine<UTConfig>) -> Option<Option<crate::engine::Condition<u64>>> {
+    eng.output
+        .take_commands()
+        .into_iter()
+        .find(|c| matches!(c, Command::Respond { .. }))
+        .map(|c| c.condition().cloned())
+}
+
+/// A successful reply waits until the request's last entry is on disk (the
+/// core no longer awaits the flush itself), and claims no more than the
+/// request: the leader sets matching to exactly that log id (ferrosa fork).
+#[test]
+fn test_append_entries_success_reply_waits_for_the_requests_last_entry() -> anyhow::Result<()> {
+    let mut eng = eng();
+    eng.output.take_commands();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    eng.handle_append_entries(
+        &Vote::new_committed(2, 1),
+        Some(log_id(2, 1, 3)),
+        vec![blank_ent(2, 1, 4), blank_ent(2, 1, 5)],
+        Some(crate::async_runtime::TokioOneShotSender(tx)),
+    );
+    assert_eq!(
+        Some(Some(crate::engine::Condition::LogFlushed {
+            log_id: Some(log_id(2, 1, 5))
+        })),
+        reply_condition(&mut eng)
+    );
+    Ok(())
+}
+
+/// A heartbeat claims only `prev_log_id`, so a follower with a large append
+/// still flushing answers it as soon as `prev_log_id` is durable.
+#[test]
+fn test_append_entries_heartbeat_reply_claims_only_prev_log_id() -> anyhow::Result<()> {
+    let mut eng = eng();
+    eng.output.take_commands();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    eng.handle_append_entries(
+        &Vote::new_committed(2, 1),
+        Some(log_id(1, 1, 1)),
+        Vec::<Entry<UTConfig>>::new(),
+        Some(crate::async_runtime::TokioOneShotSender(tx)),
+    );
+    assert_eq!(
+        Some(Some(crate::engine::Condition::LogFlushed {
+            log_id: Some(log_id(1, 1, 1))
+        })),
+        reply_condition(&mut eng)
+    );
+    Ok(())
+}
+
+/// A rejection claims nothing stored, so it is sent at once.
+#[test]
+fn test_append_entries_rejection_reply_does_not_wait() -> anyhow::Result<()> {
+    let mut eng = eng();
+    eng.output.take_commands();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    eng.handle_append_entries(
+        &Vote::new(1, 1),
+        None,
+        Vec::<Entry<UTConfig>>::new(),
+        Some(crate::async_runtime::TokioOneShotSender(tx)),
+    );
+    assert_eq!(Some(None), reply_condition(&mut eng));
+    Ok(())
+}

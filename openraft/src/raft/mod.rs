@@ -273,6 +273,8 @@ where C: RaftTypeConfig
             helper.get_initial_state().await?
         };
 
+        // Every entry read back from storage is on disk.
+        let log_flush = crate::core::log_flush::LogFlushProgress::new(state.log_ids.last().map(|l| l.index));
         let engine = Engine::new(state, eng_config);
 
         let sm_handle = worker::Worker::spawn(state_machine, tx_notify.clone());
@@ -288,6 +290,8 @@ where C: RaftTypeConfig
             engine,
 
             client_resp_channels: BTreeMap::new(),
+            log_flush,
+            flush_waiters: Default::default(),
 
             replications: Default::default(),
             leader_data: None,

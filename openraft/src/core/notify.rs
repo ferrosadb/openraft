@@ -42,6 +42,15 @@ where C: RaftTypeConfig
     /// Result of executing a command sent from state machine worker.
     StateMachine { command_result: sm::CommandResult<C> },
 
+    /// A local log append submitted by the core is on disk, or failed
+    /// (ferrosa fork). The core never awaits the flush itself.
+    LogFlushed {
+        /// The truncation epoch the append was submitted in; see `core::log_flush`.
+        epoch: u64,
+        last_log_id: crate::LogId<C::NodeId>,
+        result: Result<(), String>,
+    },
+
     /// A tick event to wake up RaftCore to check timeout etc.
     Tick {
         /// ith tick
@@ -84,6 +93,13 @@ where C: RaftTypeConfig
             }
             Self::StateMachine { command_result } => {
                 format!("StateMachine command done: {:?}", command_result)
+            }
+            Self::LogFlushed {
+                epoch,
+                last_log_id,
+                result,
+            } => {
+                format!("LogFlushed: epoch {} upto {}: {:?}", epoch, last_log_id, result)
             }
             Self::Tick { i } => {
                 format!("Tick {}", i)

@@ -44,12 +44,13 @@ async fn commit_joint_config_during_0_to_012() -> Result<()> {
     router.new_raft_node(2).await;
 
     tracing::info!(log_index, "--- adding new nodes to cluster");
-    let mut new_nodes = futures::stream::FuturesUnordered::new();
-    new_nodes.push(router.add_learner(0, 1));
-    new_nodes.push(router.add_learner(0, 2));
-    while let Some(inner) = new_nodes.next().await {
-        inner?;
-    }
+    // One at a time: a membership change is committed once the leader's log
+    // flush is reported, which the core no longer awaits inline (ferrosa
+    // fork), so a second change submitted before that is rejected as
+    // "already undergoing a configuration change", as it always was in a
+    // multi-voter cluster. Concurrent adds are not what this test checks.
+    router.add_learner(0, 1).await?;
+    router.add_learner(0, 2).await?;
     log_index += 2;
 
     router.wait_for_log(&btreeset![0], Some(log_index), timeout(), "init node 0").await?;

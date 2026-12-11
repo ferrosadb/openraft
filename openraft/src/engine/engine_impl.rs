@@ -458,11 +458,7 @@ where C: RaftTypeConfig
             lease_status,
         );
 
-        tracing::info!(
-            ?decision,
-            "PreVote decision (W3.2: lease-aware): {:?}",
-            decision
-        );
+        tracing::info!(?decision, "PreVote decision (W3.2: lease-aware): {:?}", decision);
 
         PreVoteResponse {
             vote: vote.clone(),
@@ -493,11 +489,7 @@ where C: RaftTypeConfig
         let req_term = req.vote.leader_id().get_term();
 
         if req_term < my_term {
-            tracing::warn!(
-                req_term,
-                my_term,
-                "TimeoutNow rejected: sender's term is stale"
-            );
+            tracing::warn!(req_term, my_term, "TimeoutNow rejected: sender's term is stale");
             return TimeoutNowResponse::new(self.state.vote_ref(), false);
         }
 
@@ -542,13 +534,21 @@ where C: RaftTypeConfig
             func_name!()
         );
 
+        // A success tells the leader every entry up to the request's last log
+        // id is stored; the leader sets its matching index to exactly that. It
+        // must not be sent until those entries are on disk. The core does not
+        // wait for the flush, so the reply does (ferrosa fork). A heartbeat
+        // claims only `prev_log_id`, which is normally durable already, so it
+        // is answered at once even while a large append is still flushing.
+        let claimed = entries.last().map(|e| e.get_log_id().clone()).or_else(|| prev_log_id.clone());
         let res = self.append_entries(vote, prev_log_id, entries);
         let is_ok = res.is_ok();
 
         if let Some(tx) = tx {
+            let when = is_ok.then(|| crate::engine::Condition::LogFlushed { log_id: claimed });
             let resp: AppendEntriesResponse<C::NodeId> = res.into();
             self.output.push_command(Command::Respond {
-                when: None,
+                when,
                 resp: Respond::new(Ok(resp), tx),
             });
         }

@@ -1,6 +1,7 @@
 //! Replication stream.
 
 pub(crate) mod callbacks;
+pub(crate) mod heartbeat;
 pub(crate) mod hint;
 mod replication_session_id;
 pub(crate) mod request;
@@ -72,6 +73,10 @@ where C: RaftTypeConfig
 
     /// The channel used for communicating with the replication task.
     pub(crate) tx_repl: mpsc::UnboundedSender<Replicate<C>>,
+
+    /// Wakes the target's heartbeat worker, which sends heartbeats on its own
+    /// connection so they never wait behind an in-flight append (ferrosa fork).
+    pub(crate) tx_heartbeat: mpsc::UnboundedSender<()>,
 }
 
 /// A task responsible for sending replication events to a target follower in the Raft cluster.
@@ -145,6 +150,9 @@ where
     /// Appropriate number of entries to send.
     /// This is only used by AppendEntries RPC.
     entries_hint: ReplicationHint,
+
+    /// `matching` and `committed` as the heartbeat worker sends them.
+    heartbeat_view: heartbeat::SharedHeartbeatView<C>,
 }
 
 impl<C, N, LS> ReplicationCore<C, N, LS>
@@ -165,6 +173,7 @@ where
         matching: Option<LogId<C::NodeId>>,
         network: N::Network,
         snapshot_network: N::Network,
+        heartbeat_network: N::Network,
         log_reader: LS::LogReader,
         snapshot_reader: SnapshotReader<C>,
         tx_raft_core: mpsc::UnboundedSender<Notify<C>>,
@@ -180,6 +189,25 @@ where
 
         // other component to ReplicationStream
         let (tx_event, rx_event) = mpsc::unbounded_channel();
+
+        let heartbeat_view = Arc::new(std::sync::Mutex::new(heartbeat::HeartbeatView {
+            matching: matching.clone(),
+            committed: committed.clone(),
+        }));
+        let (tx_heartbeat, rx_heartbeat) = mpsc::unbounded_channel();
+        let heartbeat_worker = heartbeat::HeartbeatWorker::<C, N> {
+            target: target.clone(),
+            session_id: session_id.clone(),
+            network: heartbeat_network,
+            view: Arc::clone(&heartbeat_view),
+            // Same budget as a heartbeat on the replication stream had.
+            timeout: Duration::from_millis(config.heartbeat_interval * 2),
+            rx: rx_heartbeat,
+            tx_raft_core: tx_raft_core.clone(),
+        };
+        // The worker ends when `tx_heartbeat` (held by the handle) is dropped.
+        #[allow(clippy::let_underscore_future)]
+        let _ = C::AsyncRuntime::spawn(heartbeat_worker.run().instrument(span.clone()));
 
         let this = Self {
             target,
@@ -198,6 +226,7 @@ where
             weak_tx_event: tx_event.downgrade(),
             next_action: None,
             entries_hint: Default::default(),
+            heartbeat_view,
         };
 
         let join_handle = C::AsyncRuntime::spawn(this.main().instrument(span));
@@ -205,6 +234,7 @@ where
         ReplicationHandle {
             join_handle,
             tx_repl: tx_event,
+            tx_heartbeat,
         }
     }
 
@@ -545,6 +575,7 @@ where
             Ok(matching) => {
                 self.validate_matching(matching.clone());
                 self.matching = matching.clone();
+                self.heartbeat_view.lock().expect("heartbeat view poisoned").matching = matching.clone();
             }
             Err(_conflict) => {
                 // Conflict is not allowed to be less than the current matching.
@@ -682,6 +713,7 @@ where
                 );
 
                 self.committed = c;
+                self.heartbeat_view.lock().expect("heartbeat view poisoned").committed = self.committed.clone();
 
                 // If there is no action, fill in an heartbeat action to send committed index.
                 if self.next_action.is_none() {

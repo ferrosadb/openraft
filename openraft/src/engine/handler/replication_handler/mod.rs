@@ -374,11 +374,12 @@ where C: RaftTypeConfig
                         send_none
                     );
 
-                    #[allow(clippy::collapsible_if)]
-                    if e == &Inflight::None {
-                        if send_none == SendNone::True {
-                            Self::send_to_target(self.output, id, e);
-                        }
+                    // A heartbeat goes out even while data is in flight: it
+                    // travels on the target's heartbeat worker, not behind the
+                    // in-flight append, so a slow follower disk does not
+                    // silence the leader (ferrosa fork).
+                    if send_none == SendNone::True {
+                        Self::send_to_target(self.output, id, &Inflight::None);
                     }
                 }
             }

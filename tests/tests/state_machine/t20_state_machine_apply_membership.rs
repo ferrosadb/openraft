@@ -54,13 +54,11 @@ async fn state_machine_apply_membership() -> Result<()> {
     router.new_raft_node(4).await;
 
     tracing::info!(log_index, "--- adding new nodes to cluster");
-    let mut new_nodes = futures::stream::FuturesUnordered::new();
-    new_nodes.push(router.add_learner(0, 1));
-    new_nodes.push(router.add_learner(0, 2));
-    new_nodes.push(router.add_learner(0, 3));
-    new_nodes.push(router.add_learner(0, 4));
-    while let Some(inner) = new_nodes.next().await {
-        inner?;
+    // One at a time: the leader's flush is reported as an event (ferrosa fork),
+    // so a membership change submitted before the previous one commits is
+    // rejected as "already undergoing a configuration change".
+    for id in 1..=4 {
+        router.add_learner(0, id).await?;
     }
     log_index += 4;
     router.wait_for_log(&btreeset![0], Some(log_index), None, "add learner").await?;

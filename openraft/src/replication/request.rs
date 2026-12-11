@@ -12,6 +12,10 @@ where C: RaftTypeConfig
     Committed(Option<LogId<C::NodeId>>),
 
     /// Send an empty AppendEntries RPC as heartbeat.
+    ///
+    /// Unused since heartbeats moved to `replication::heartbeat` (ferrosa
+    /// fork); kept so the stream's handling stays as upstream wrote it.
+    #[allow(dead_code)]
     Heartbeat,
 
     /// Send a chunk of data, e.g., logs or snapshot.

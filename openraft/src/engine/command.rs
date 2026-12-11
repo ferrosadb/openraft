@@ -16,7 +16,6 @@ use crate::raft::TimeoutNowResponse;
 use crate::raft::VoteRequest;
 use crate::raft::VoteResponse;
 use crate::type_config::alias::OneshotSenderOf;
-use crate::LeaderId;
 use crate::LogId;
 use crate::NodeId;
 use crate::OptionalSend;
@@ -207,15 +206,12 @@ where C: RaftTypeConfig
 pub(crate) enum Condition<NID>
 where NID: NodeId
 {
-    /// Wait until the log is flushed to the disk.
-    ///
-    /// In raft, a log io can be uniquely identified by `(leader_id, log_id)`, not `log_id`.
-    /// A same log id can be written multiple times by different leaders.
-    #[allow(dead_code)]
-    LogFlushed {
-        leader: LeaderId<NID>,
-        log_id: Option<LogId<NID>>,
-    },
+    /// Wait until every local log entry up to `log_id` is on disk (ferrosa
+    /// fork). A reply that claims entries are stored, such as a successful
+    /// AppendEntries response, waits on this instead of the core awaiting the
+    /// flush. A log id names one entry only between truncations; the core
+    /// tracks truncation epochs (`core::log_flush`), so the index is enough.
+    LogFlushed { log_id: Option<LogId<NID>> },
 
     /// Wait until the log is applied to the state machine.
     #[allow(dead_code)]

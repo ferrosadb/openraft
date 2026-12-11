@@ -195,6 +195,15 @@ where
 
     pub(crate) engine: Engine<C>,
 
+    /// Which submitted log appends are known to be on disk (ferrosa fork).
+    pub(crate) log_flush: crate::core::log_flush::LogFlushProgress,
+
+    /// Replies that claim entries are stored, held until those entries are on
+    /// disk. They are held aside, not left at the head of the command queue,
+    /// so a reply waiting for a slow flush never holds up a heartbeat reply
+    /// or any other command behind it (ferrosa fork).
+    pub(crate) flush_waiters: std::collections::VecDeque<(LogId<C::NodeId>, Command<C>)>,
+
     /// Channels to send result back to client when logs are applied.
     pub(crate) client_resp_channels: BTreeMap<u64, ResponderOf<C>>,
 
@@ -806,9 +815,14 @@ where
         self.engine.state.membership_state.effective().get_node(&leader_id).cloned()
     }
 
-    /// A temp wrapper to make non-blocking `append_to_log` a blocking.
+    /// Submit entries to the log store without waiting for them to reach the
+    /// disk (ferrosa fork). The flush completes as [`Notify::LogFlushed`], so
+    /// the core keeps handling ticks, heartbeats and replies while the disk
+    /// works. Everything that claims the entries are stored waits on
+    /// `log_flush`: AppendEntries replies (`Condition::LogFlushed`), the
+    /// follower's commit, and the leader's own replication progress.
     #[tracing::instrument(level = "debug", skip_all)]
-    pub(crate) async fn append_to_log<I>(
+    pub(crate) async fn submit_append<I>(
         &mut self,
         entries: I,
         vote: Vote<C::NodeId>,
@@ -818,18 +832,60 @@ where
         I: IntoIterator<Item = C::Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        tracing::debug!("append_to_log");
+        tracing::debug!("submit_append");
 
         let (tx, rx) = C::AsyncRuntime::oneshot();
-        let log_io_id = LogIOId::new(vote, Some(last_log_id));
+        let log_io_id = LogIOId::new(vote, Some(last_log_id.clone()));
 
         let callback = LogFlushed::new(log_io_id, tx);
 
         self.log_store.append(entries, callback).await?;
-        rx.await
-            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
-            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
+
+        let epoch = self.log_flush.epoch();
+        let tx_notify = self.tx_notify.clone();
+        // False positive lint warning(`non-binding `let` on a future`): https://github.com/rust-lang/rust-clippy/issues/9932
+        #[allow(clippy::let_underscore_future)]
+        let _ = C::spawn(async move {
+            let result = match rx.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(format!("log store dropped the flush callback: {}", e)),
+            };
+            if tx_notify
+                .send(Notify::LogFlushed {
+                    epoch,
+                    last_log_id,
+                    result,
+                })
+                .is_err()
+            {
+                tracing::warn!("RaftCore is gone; a log flush result was not delivered");
+            }
+        });
         Ok(())
+    }
+
+    /// Send held replies whose entries are now on disk (ferrosa fork).
+    async fn release_flushed(&mut self) -> Result<(), StorageError<C::NodeId>> {
+        let waiters = std::mem::take(&mut self.flush_waiters);
+        for (log_id, cmd) in waiters {
+            if self.is_log_durable(Some(&log_id)) {
+                if let Command::Respond { resp, .. } = cmd {
+                    resp.send();
+                }
+            } else {
+                self.flush_waiters.push_back((log_id, cmd));
+            }
+        }
+        Ok(())
+    }
+
+    /// Is every local entry up to `log_id` on disk?
+    fn is_log_durable(&self, log_id: Option<&LogId<C::NodeId>>) -> bool {
+        self.log_flush.is_durable(
+            log_id.map(|l| l.index),
+            self.engine.state.io_snapshot_last_log_id().map(|l| l.index),
+        )
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -934,6 +990,7 @@ where
         let membership_log_id = self.engine.state.membership_state.effective().log_id();
         let network = self.network.new_client(target.clone(), target_node).await;
         let snapshot_network = self.network.new_client(target.clone(), target_node).await;
+        let heartbeat_network = self.network.new_client(target.clone(), target_node).await;
 
         let leader = self.engine.leader.as_ref().unwrap();
 
@@ -947,6 +1004,7 @@ where
             progress_entry.matching,
             network,
             snapshot_network,
+            heartbeat_network,
             self.log_store.get_log_reader().await,
             self.sm_handle.new_snapshot_reader(),
             self.tx_notify.clone(),
@@ -1427,6 +1485,27 @@ where
                 }
             }
 
+            Notify::LogFlushed {
+                epoch,
+                last_log_id,
+                result,
+            } => {
+                if let Err(e) = result {
+                    tracing::error!(error = e, upto = display(&last_log_id), "raft log flush failed");
+                    return Err(Fatal::from(StorageError::from(StorageIOError::write_logs(
+                        AnyError::error(e),
+                    ))));
+                }
+                if self.log_flush.on_flushed(epoch, last_log_id.index) {
+                    // The leader counts its own entries toward the quorum only
+                    // once they are on disk.
+                    if let Ok(mut lh) = self.engine.leader_handler() {
+                        lh.replication_handler().update_local_progress(Some(last_log_id));
+                    }
+                    self.release_flushed().await?;
+                }
+            }
+
             Notify::Tick { i } => {
                 // check every timer
 
@@ -1777,11 +1856,7 @@ where
 
         let last_ack = self.last_quorum_acked_time();
         let elapsed_since_ack = last_ack.map(|t| now - t);
-        let elapsed_since_election = self
-            .leader_data
-            .as_ref()
-            .map(|ld| now - ld.elected_at)
-            .unwrap_or_default();
+        let elapsed_since_election = self.leader_data.as_ref().map(|ld| now - ld.elected_at).unwrap_or_default();
 
         let decision = cq.should_step_down(elapsed_since_ack, elapsed_since_election);
 
@@ -1838,16 +1913,12 @@ where
             return;
         }
 
-        // 4. Verify target is caught up. The leader's catch-up loop is in
-        //    `Trigger::transfer_to`; here we do a final check.
+        // 4. Verify target is caught up. The leader's catch-up loop is in `Trigger::transfer_to`; here we
+        //    do a final check.
         let leader_last = self.engine.state.last_log_id().cloned();
         let matched: Option<LogId<C::NodeId>> = if let Some(leader) = self.engine.leader.as_ref() {
             // Find the target in the leader's progress map.
-            leader
-                .progress
-                .iter()
-                .find(|(id, _)| *id == target)
-                .and_then(|(_, entry)| entry.matching.clone())
+            leader.progress.iter().find(|(id, _)| *id == target).and_then(|(_, entry)| entry.matching.clone())
         } else {
             None
         };
@@ -1891,11 +1962,10 @@ where
                 if resp.started_election {
                     tracing::info!(target = display(&target), "TimeoutNow accepted by target");
                     // Voluntary step-down (per ADR-012, "simple stop-heartbeats" path):
-                    //   - Disable heartbeat dispatch so followers' lease check stops being
-                    //     refreshed and they will grant the target's VoteRequest after
-                    //     `leader_lease` expires.
-                    //   - Call leader_step_down() so the engine reconsiders its server state
-                    //     once the membership pipeline allows it.
+                    //   - Disable heartbeat dispatch so followers' lease check stops being refreshed and they will
+                    //     grant the target's VoteRequest after `leader_lease` expires.
+                    //   - Call leader_step_down() so the engine reconsiders its server state once the membership
+                    //     pipeline allows it.
                     //
                     // This is the trade-off documented in sprint-03-openraft-patches.md:
                     // adds up to election_timeout latency before the target can win, but
@@ -1910,7 +1980,11 @@ where
                 }
             }
             Err(e) => {
-                tracing::error!(target = display(&target), error = display(&e), "network error sending TimeoutNow");
+                tracing::error!(
+                    target = display(&target),
+                    error = display(&e),
+                    "network error sending TimeoutNow"
+                );
                 let _ = tx.send(Err(crate::error::TransferError::Network(e.to_string())));
             }
         }
@@ -2008,8 +2082,18 @@ where
 
         if let Some(condition) = condition {
             match condition {
-                Condition::LogFlushed { .. } => {
-                    todo!()
+                Condition::LogFlushed { log_id } => {
+                    if !self.is_log_durable(log_id.as_ref()) {
+                        tracing::debug!(
+                            "log upto {} is not yet flushed, hold cmd: {:?}",
+                            DisplayOption(log_id),
+                            cmd
+                        );
+                        // `is_log_durable(None)` is always true, so `log_id` is set.
+                        let log_id = log_id.clone().expect("an empty log is always durable");
+                        self.flush_waiters.push_back((log_id, cmd));
+                        return Ok(None);
+                    }
                 }
                 Condition::Applied { log_id } => {
                     if self.engine.state.io_applied() < log_id.as_ref() {
@@ -2047,13 +2131,8 @@ where
                 let last_log_id = entries.last().unwrap().get_log_id().clone();
                 tracing::debug!("AppendInputEntries: {}", DisplaySlice::<_>(&entries),);
 
-                self.append_to_log(entries, vote, last_log_id.clone()).await?;
-
-                // The leader may have changed.
-                // But reporting to a different leader is not a problem.
-                if let Ok(mut lh) = self.engine.leader_handler() {
-                    lh.replication_handler().update_local_progress(Some(last_log_id));
-                }
+                // The leader's own progress is raised by `Notify::LogFlushed`.
+                self.submit_append(entries, vote, last_log_id).await?;
             }
             Command::SaveVote { vote } => {
                 self.log_store.save_vote(&vote).await?;
@@ -2071,6 +2150,19 @@ where
                 self.engine.state.io_state_mut().update_purged(Some(upto));
             }
             Command::DeleteConflictLog { since } => {
+                // Flushes submitted before this no longer describe the log.
+                self.log_flush.truncate(since.index);
+                // A held reply that claims an entry being deleted must never be
+                // sent: the entry it names is gone. Dropping it fails the RPC.
+                let before = self.flush_waiters.len();
+                self.flush_waiters.retain(|(log_id, _)| log_id.index < since.index);
+                if self.flush_waiters.len() != before {
+                    tracing::info!(
+                        dropped = before - self.flush_waiters.len(),
+                        since = display(&since),
+                        "dropped held AppendEntries replies for truncated entries"
+                    );
+                }
                 self.log_store.truncate(since.clone()).await?;
 
                 // Inform clients waiting for logs to be applied.
@@ -2106,6 +2198,12 @@ where
                 ref already_committed,
                 ref upto,
             } => {
+                // A follower may apply committed entries whose local append is
+                // still flushing (ferrosa fork): committed means a quorum holds
+                // them durably, the follower acknowledged nothing it has not
+                // flushed, and a restart with the state machine ahead of the
+                // log is repaired by `StorageHelper::get_initial_state`
+                // ("Clean the hole between last_log_id and last_applied").
                 self.log_store.save_committed(Some(upto.clone())).await?;
                 self.apply_to_state_machine(seq, already_committed.next_index(), upto.index).await?;
             }
@@ -2114,7 +2212,10 @@ where
 
                 match req {
                     Inflight::None => {
-                        let _ = node.tx_repl.send(Replicate::Heartbeat);
+                        // Heartbeats go to the target's heartbeat worker, which
+                        // never waits behind an in-flight append (ferrosa fork).
+                        // A closed worker means the stream is being torn down.
+                        let _ = node.tx_heartbeat.send(());
                     }
                     Inflight::Logs { id, log_id_range } => {
                         let _ = node.tx_repl.send(Replicate::logs(RequestId::new_append_entries(id), log_id_range));
@@ -2166,19 +2267,17 @@ where
 /// Two distinct conditions are checked here, and only one of them is reachable
 /// in practice:
 ///
-/// 1. **An inverted range (`since > end`)** -- last_applied has run ahead of
-///    committed. This is the condition that actually panicked. The caller's
-///    `since == end` early return does not cover it, its `debug_assert!` is
-///    compiled out of release builds, and `check_range_matches_entries` sees
-///    `want_first > want_last`, classifies the range as empty and returns Ok --
-///    so an empty vec reaches the index with nothing objecting.
+/// 1. **An inverted range (`since > end`)** -- last_applied has run ahead of committed. This is the
+///    condition that actually panicked. The caller's `since == end` early return does not cover it,
+///    its `debug_assert!` is compiled out of release builds, and `check_range_matches_entries` sees
+///    `want_first > want_last`, classifies the range as empty and returns Ok -- so an empty vec
+///    reaches the index with nothing objecting.
 ///
-/// 2. **A short read (`returned < end - since`)** -- log truncation, compaction
-///    racing a read, or a hole from an interrupted write. In the current code
-///    this is ALREADY rejected by `check_range_matches_entries` before it gets
-///    here, so this arm is defence in depth rather than the live bug. It is kept
-///    because it costs nothing and the defensive check is not guaranteed to
-///    stay in that path.
+/// 2. **A short read (`returned < end - since`)** -- log truncation, compaction racing a read, or a
+///    hole from an interrupted write. In the current code this is ALREADY rejected by
+///    `check_range_matches_entries` before it gets here, so this arm is defence in depth rather
+///    than the live bug. It is kept because it costs nothing and the defensive check is not
+///    guaranteed to stay in that path.
 ///
 /// See the tests in `log_read_shortfall_tests`, which pin both behaviours.
 ///

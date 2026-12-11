@@ -71,11 +71,26 @@ fn test_leader_send_heartbeat() -> anyhow::Result<()> {
         );
     }
 
-    // No RPC will be sent if there are inflight RPC
+    // With data in flight, no second data RPC is sent, but a heartbeat still
+    // is: it goes to the target's heartbeat worker, not behind the in-flight
+    // append, so a follower with a slow disk keeps hearing from the leader
+    // (ferrosa fork).
     {
         eng.output.clear_commands();
         eng.leader_handler()?.send_heartbeat();
-        assert!(eng.output.take_commands().is_empty());
+        assert_eq!(
+            vec![
+                Command::Replicate {
+                    target: 2,
+                    req: Inflight::None,
+                },
+                Command::Replicate {
+                    target: 3,
+                    req: Inflight::None,
+                },
+            ],
+            eng.output.take_commands()
+        );
     }
 
     // No data to send, sending a heartbeat is to send empty RPC:
