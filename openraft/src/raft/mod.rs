@@ -294,6 +294,7 @@ where C: RaftTypeConfig
 
             tx_api: tx_api.clone(),
             rx_api,
+            deferred_api_msg: None,
 
             tx_notify,
             rx_notify,

@@ -109,6 +109,11 @@ where C: RaftTypeConfig
             tracing::info!("vote is changing from {} to {}", self.state.vote_ref(), vote);
 
             self.state.vote.update(C::now(), vote.clone());
+
+            // A resignation only applies to the vote it was made for: a greater vote names
+            // another leader (or another term) and clears it.
+            self.state.leader_resigned = false;
+
             self.output.push_command(Command::SaveVote { vote: vote.clone() });
         } else {
             self.state.vote.touch(C::now());

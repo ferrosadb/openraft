@@ -21,6 +21,7 @@ use crate::engine::handler::snapshot_handler::SnapshotHandler;
 use crate::engine::handler::vote_handler::VoteHandler;
 use crate::engine::Command;
 use crate::engine::EngineOutput;
+use crate::engine::LeaderLease;
 use crate::engine::Respond;
 use crate::entry::RaftEntry;
 use crate::entry::RaftPayload;
@@ -298,8 +299,13 @@ where C: RaftTypeConfig
         );
 
         if vote.is_committed() {
+            // A node that has voluntarily stepped down (CheckQuorum, ADR-012 W3.7) has surrendered
+            // its lease (`LeaderLease::invalidate()`): it must not reject votes on behalf of a
+            // leadership it has already given up.
+            let lease_invalidated = self.state.leader_resigned;
+
             // Current leader lease has not yet expired, reject voting request
-            if now <= vote_utime + lease {
+            if !lease_invalidated && now <= vote_utime + lease {
                 tracing::info!(
                     "reject vote-request: leader lease has not yet expire; now; {:?}, vote is updatd at: {:?}, leader lease({:?}) will expire after {:?}",
                     now,
@@ -431,20 +437,15 @@ where C: RaftTypeConfig
         // we treat `vote_last_modified` as the "last heard from leader" timestamp
         // when the local vote is committed. If the local vote is not committed,
         // the lease has not been granted to anyone — treat as expired.
+        //
+        // A node that stepped down via CheckQuorum (ADR-012 W3.7) has surrendered its lease, so
+        // `invalidated` wins and its pre-votes are granted from then on.
         let lease_status = if vote.is_committed() {
-            match self.state.vote_last_modified() {
-                Some(t) => {
-                    let elapsed = now - t;
-                    if elapsed < lease {
-                        crate::engine::LeaseStatus::Active {
-                            remaining: lease - elapsed,
-                        }
-                    } else {
-                        crate::engine::LeaseStatus::Expired
-                    }
-                }
-                None => crate::engine::LeaseStatus::Expired,
+            LeaderLease {
+                election_timeout_ms: lease.as_millis() as u64,
+                invalidated: self.state.leader_resigned,
             }
+            .is_active(self.state.vote_last_modified().map(|t| now - t))
         } else {
             crate::engine::LeaseStatus::Expired
         };
@@ -648,6 +649,44 @@ where C: RaftTypeConfig
         if em.log_id().as_ref() <= self.state.committed() {
             self.vote_handler().update_internal_server_state();
         }
+    }
+
+    /// Voluntarily step down from leadership at the current term (CheckQuorum, Ongaro §6.4).
+    ///
+    /// Used by the ferrosa CheckQuorum extension (ADR-012 W3.7) when the leader has lost contact
+    /// with a quorum of voters: the node gives up the leader role immediately.
+    ///
+    /// The term and the persisted vote are deliberately left untouched. Bumping the term here
+    /// would defeat PreVote — a stranded leader that inflated its term is exactly the runaway-term
+    /// failure PreVote exists to prevent. Instead the resignation is recorded in
+    /// [`RaftState::leader_resigned`], which makes `is_leader()` false, turns the server-state into
+    /// `Follower` and invalidates the leader lease for (Pre)Vote handling, all at the same term.
+    ///
+    /// Unlike [`Self::leader_step_down`], which only re-evaluates the server-state once a
+    /// membership without this node is committed, this demotion is immediate: the node is still a
+    /// voter of the current membership and evaluates back to `Leader` there.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub(crate) fn check_quorum_step_down(&mut self) {
+        if self.state.server_state != ServerState::Leader {
+            return;
+        }
+
+        tracing::warn!(
+            id = display(&self.config.id),
+            vote = display(self.state.vote_ref()),
+            "CheckQuorum: voluntarily stepping down to Follower at the current term"
+        );
+
+        self.state.leader_resigned = true;
+
+        // Drop the leader and candidate views: replication streams, progress and the
+        // heartbeat timer are derived from them.
+        self.leader = None;
+        self.candidate = None;
+
+        // Recalc the server-state (Leader -> Follower). This emits `Command::QuitLeader`, which
+        // makes the runtime drop `leader_data`.
+        self.vote_handler().server_state_handler().update_server_state_if_changed();
     }
 
     /// Update Engine state when a new snapshot is built.

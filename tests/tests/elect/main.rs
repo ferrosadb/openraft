@@ -11,3 +11,4 @@ mod fixtures;
 mod t10_elect_compare_last_log;
 mod t11_elect_seize_leadership;
 mod t12_pre_vote_basic;
+mod t13_elect_switch_getter;

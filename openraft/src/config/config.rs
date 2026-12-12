@@ -3,11 +3,12 @@
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyerror::AnyError;
 use clap::Parser;
-use rand::Rng;
+use rand::RngExt;
 
 use crate::config::error::ConfigError;
 use crate::raft_state::LogStateReader;
@@ -291,6 +292,14 @@ impl RuntimeConfig {
             enable_elect: AtomicBool::from(config.enable_elect),
         }
     }
+
+    /// Whether a follower may start an election when its leader lease times out.
+    ///
+    /// This is the switch `RuntimeConfigHandle::elect()` sets. `Trigger::elect()` does not
+    /// consult it, so a caller that triggers elections itself reads it here to honour it.
+    pub(crate) fn elect_enabled(&self) -> bool {
+        self.enable_elect.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for Config {
@@ -302,7 +311,7 @@ impl Default for Config {
 impl Config {
     /// Generate a new random election timeout within the configured min & max.
     pub fn new_rand_election_timeout<RT: AsyncRuntime>(&self) -> u64 {
-        RT::thread_rng().gen_range(self.election_timeout_min..self.election_timeout_max)
+        RT::thread_rng().random_range(self.election_timeout_min..self.election_timeout_max)
     }
 
     /// Get the timeout for sending and installing the last snapshot segment.

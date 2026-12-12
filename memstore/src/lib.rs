@@ -10,6 +10,7 @@ use std::fmt::Debug;
 use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -113,6 +114,9 @@ pub enum BlockOperation {
     DelayBuildingSnapshot,
     BuildSnapshot,
     PurgeLog,
+    /// Delay every log append before it returns, standing in for a slow fsync so that client
+    /// writes queue up behind it.
+    AppendLog,
 }
 
 /// An in-memory storage system implementing the `RaftStorage` trait.
@@ -125,6 +129,9 @@ pub struct MemStore {
     pub enable_saving_committed: AtomicBool,
 
     committed: RwLock<Option<LogId<MemNodeId>>>,
+
+    /// Number of `append_to_log` calls, i.e. log IOs (each one stands for an fsync). For tests.
+    append_calls: AtomicU64,
 
     /// The Raft log. Logs are stored in serialized json.
     log: RwLock<BTreeMap<u64, String>>,
@@ -155,6 +162,7 @@ impl MemStore {
             last_purged_log_id: RwLock::new(None),
             enable_saving_committed: AtomicBool::new(true),
             committed: RwLock::new(None),
+            append_calls: AtomicU64::new(0),
             log,
             sm,
             block: Mutex::new(BTreeMap::new()),
@@ -185,6 +193,11 @@ impl MemStore {
     pub async fn clear_state_machine(&self) {
         let mut sm = self.sm.write().await;
         *sm = MemStoreStateMachine::default();
+    }
+
+    /// Number of log appends (log IOs) this store has served. For testing purposes.
+    pub fn append_calls(&self) -> u64 {
+        self.append_calls.load(Ordering::SeqCst)
     }
 
     /// Block an operation for testing purposes.
@@ -406,6 +419,12 @@ impl RaftStorage<TypeConfig> for Arc<MemStore> {
     #[tracing::instrument(level = "trace", skip(self, entries))]
     async fn append_to_log<I>(&mut self, entries: I) -> Result<(), StorageError<MemNodeId>>
     where I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend {
+        self.append_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(d) = self.get_blocking(&BlockOperation::AppendLog) {
+            tracing::info!(?d, "block appending log");
+            tokio::time::sleep(d).await;
+        }
+
         let mut log = self.log.write().await;
         for entry in entries {
             let s =

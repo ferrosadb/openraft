@@ -46,7 +46,7 @@ pub trait AsyncRuntime: Debug + Default + PartialEq + Eq + OptionalSend + Option
     type Timeout<R, T: Future<Output = R> + OptionalSend>: Future<Output = Result<R, Self::TimeoutError>> + OptionalSend;
 
     /// Type of a thread-local random number generator.
-    type ThreadLocalRng: rand::Rng;
+    type ThreadLocalRng: rand::RngExt;
 
     /// Type of a `oneshot` sender.
     type OneshotSender<T: OptionalSend>: AsyncOneshotSendExt<T> + OptionalSend + OptionalSync + Debug + Sized;
@@ -161,7 +161,7 @@ impl AsyncRuntime for TokioRuntime {
 
     #[inline]
     fn thread_rng() -> Self::ThreadLocalRng {
-        rand::thread_rng()
+        rand::rng()
     }
 
     #[inline]

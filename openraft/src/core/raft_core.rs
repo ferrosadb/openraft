@@ -105,6 +105,12 @@ use crate::StorageError;
 use crate::StorageIOError;
 use crate::Vote;
 
+/// The most queued client writes appended through one `leader_append_entries` call.
+///
+/// It bounds the work and the memory one batch takes on the core task; a longer queue is taken
+/// in several batches.
+pub(crate) const MAX_CLIENT_WRITE_BATCH: usize = 1024;
+
 /// A temp struct to hold the data for a node that is being applied.
 #[derive(Debug)]
 pub(crate) struct ApplyingEntry<NID: NodeId, N: Node> {
@@ -200,6 +206,12 @@ where
     #[allow(dead_code)]
     pub(crate) tx_api: mpsc::UnboundedSender<RaftMsg<C>>,
     pub(crate) rx_api: mpsc::UnboundedReceiver<RaftMsg<C>>,
+
+    /// The message that ended the last client-write batch: taken from `rx_api`
+    /// but not handled yet. It is handled before anything else is read from
+    /// `rx_api`, and only after the batch's commands ran, so every message sees
+    /// the same state it would have seen without batching.
+    pub(crate) deferred_api_msg: Option<RaftMsg<C>>,
 
     /// A Sender to send callback by other components to [`RaftCore`], when an action is finished,
     /// such as flushing log to disk, or applying log entries to state machine.
@@ -496,24 +508,100 @@ where
     pub fn write_entry(&mut self, entry: C::Entry, resp_tx: Option<ResponderOf<C>>) -> bool {
         tracing::debug!(payload = display(&entry), "write_entry");
 
-        let (mut lh, tx) = if let Some((lh, tx)) = self.engine.get_leader_handler_or_reject(resp_tx) {
-            (lh, tx)
-        } else {
-            return false;
+        self.write_entries(vec![(entry, resp_tx)])
+    }
+
+    /// Write several log entries through one `leader_append_entries` call, so that one log IO
+    /// (one fsync) covers all of them.
+    ///
+    /// The entries get consecutive log indexes in the given order, and each responder is
+    /// installed at the index of its own entry, so every write is answered exactly once, with
+    /// the result of applying that entry. When this node is not the leader, every responder is
+    /// answered with the same forward-to-leader error.
+    ///
+    /// The entries must not include more than one membership entry
+    /// (see `leader_append_entries`).
+    #[tracing::instrument(level = "debug", skip_all, fields(id = display(&self.id)))]
+    pub(crate) fn write_entries(&mut self, writes: Vec<(C::Entry, Option<ResponderOf<C>>)>) -> bool {
+        if writes.is_empty() {
+            return true;
+        }
+        let n = writes.len() as u64;
+
+        let mut lh = match self.engine.leader_handler() {
+            Ok(lh) => lh,
+            Err(forward_err) => {
+                for (_entry, tx) in writes {
+                    if let Some(tx) = tx {
+                        tx.send(Err(forward_err.clone().into()));
+                    }
+                }
+                return false;
+            }
         };
 
-        let entries = vec![entry];
+        let (entries, txs): (Vec<C::Entry>, Vec<Option<ResponderOf<C>>>) = writes.into_iter().unzip();
         // TODO: it should returns membership config error etc. currently this is done by the
         //       caller.
         lh.leader_append_entries(entries);
-        let index = lh.state.last_log_id().unwrap().index;
+        let last = lh.state.last_log_id().expect("a leader that just appended entries has a last log id").index;
+        let first = last + 1 - n;
 
-        // Install callback channels.
-        if let Some(tx) = tx {
-            self.client_resp_channels.insert(index, tx);
+        // Install callback channels: the i-th write's entry is at `first + i`.
+        for (index, tx) in (first..=last).zip(txs) {
+            if let Some(tx) = tx {
+                self.client_resp_channels.insert(index, tx);
+            }
         }
 
         true
+    }
+
+    /// Append a client write together with every client write already queued behind it.
+    ///
+    /// While the core waits for a log IO, client writes pile up in `rx_api`. Taking them in one
+    /// `leader_append_entries` turns N queued writes into one log IO instead of N, which is what
+    /// keeps a slow fsync from serialising the write path.
+    ///
+    /// The batch stops at the first queued message that is not a client write, at
+    /// [`MAX_CLIENT_WRITE_BATCH`] writes, or when the queue is empty. A message that stops the
+    /// batch goes to `deferred_api_msg`, which is handled before anything else is read from
+    /// `rx_api` and after the batch's commands ran: no message is dropped or reordered, and none
+    /// sees a state it would not have seen without batching.
+    fn take_client_write_batch(&mut self, app_data: C::D, tx: ResponderOf<C>) {
+        assert!(
+            self.deferred_api_msg.is_none(),
+            "a deferred RaftMsg must be handled before the next batch, or it would be lost"
+        );
+        let mut writes = vec![(C::Entry::from_app_data(app_data), Some(tx))];
+
+        while writes.len() < MAX_CLIENT_WRITE_BATCH {
+            match self.rx_api.try_recv() {
+                Ok(RaftMsg::ClientWriteRequest { app_data, tx }) => {
+                    writes.push((C::Entry::from_app_data(app_data), Some(tx)));
+                }
+                Ok(other) => {
+                    self.deferred_api_msg = Some(other);
+                    break;
+                }
+                // A closed channel is reported by the caller's next `recv`/`try_recv`, which
+                // returns `Fatal::Stopped`; the writes taken so far are still appended.
+                Err(mpsc::error::TryRecvError::Empty) | Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        tracing::debug!(batch = writes.len(), "append a batch of queued client writes");
+        self.write_entries(writes);
+    }
+
+    /// Handle the message that ended the last client-write batch, if any, then run the commands
+    /// it produced.
+    async fn handle_deferred_api_msg(&mut self) -> Result<(), StorageError<C::NodeId>> {
+        if let Some(msg) = self.deferred_api_msg.take() {
+            self.handle_one_api_msg(msg).await;
+            self.run_engine_commands().await?;
+        }
+        Ok(())
     }
 
     /// Send a heartbeat message to every followers/learners.
@@ -680,6 +768,12 @@ where
         let vote = self.engine.state.vote_ref();
 
         if !vote.is_committed() {
+            return None;
+        }
+
+        // A resigned leader (CheckQuorum step-down) is not a leader any more and knows of no
+        // other one yet.
+        if self.engine.state.leader_resigned {
             return None;
         }
 
@@ -1000,7 +1094,12 @@ where
     /// If the input channel is closed, it returns `Fatal::Stopped`.
     async fn process_raft_msg(&mut self, at_most: u64) -> Result<u64, Fatal<C::NodeId>> {
         for i in 0..at_most {
-            let res = self.rx_api.try_recv();
+            // The message that ended a client-write batch was queued before anything still in
+            // `rx_api`.
+            let res = match self.deferred_api_msg.take() {
+                Some(msg) => Ok(msg),
+                None => self.rx_api.try_recv(),
+            };
             let msg = match res {
                 Ok(msg) => msg,
                 Err(e) => match e {
@@ -1023,6 +1122,10 @@ where
 
             self.run_engine_commands().await?;
         }
+
+        // The budget can run out right after a batch; the message that ended it must not wait
+        // for the next wake-up of the loop.
+        self.handle_deferred_api_msg().await?;
 
         tracing::debug!("at_most({}) reached, there are more queued RaftMsg to process", at_most);
 
@@ -1159,6 +1262,18 @@ where
     #[tracing::instrument(level = "debug", skip(self, msg), fields(state = debug(self.engine.state.server_state), id=display(&self.id)))]
     pub(crate) async fn handle_api_msg(&mut self, msg: RaftMsg<C>) {
         tracing::debug!("recv from rx_api: {}", msg.summary());
+
+        // Client writes are appended in batches; a message that ends a batch is deferred to the
+        // next turn (see `deferred_api_msg`).
+        match msg {
+            RaftMsg::ClientWriteRequest { app_data, tx } => self.take_client_write_batch(app_data, tx),
+            other => self.handle_one_api_msg(other).await,
+        }
+    }
+
+    /// Handle one message from `rx_api`, without batching.
+    async fn handle_one_api_msg(&mut self, msg: RaftMsg<C>) {
+        tracing::debug!("handle rx_api message: {}", msg.summary());
 
         match msg {
             RaftMsg::AppendEntries { rpc, tx } => {
@@ -1677,9 +1792,11 @@ where
                 election_timeout_max_ms = cq.election_timeout_max_ms,
                 "CheckQuorum: leader has lost quorum contact, stepping down (ADR-012, Ongaro §6.4)",
             );
-            // Surrender lease and step down. The engine's vote handler will
-            // re-evaluate server state (Leader → Follower) on next state read.
-            self.engine.leader_step_down();
+            // Demote to Follower at the *current* term and surrender the lease.
+            // `leader_step_down()` is not usable here: it is upstream's "step down once a
+            // membership without this node is committed" path, which re-evaluates straight back
+            // to Leader while this node is still a voter.
+            self.engine.check_quorum_step_down();
         }
     }
 
@@ -2038,7 +2155,9 @@ where
 /// `apply_to_state_machine` reads `since..end` and then takes
 /// `entries[entries.len() - 1]`. On an empty vec that subtraction underflows:
 ///
-///     index out of bounds: the len is 0 but the index is 18446744073709551615
+/// ```text
+/// index out of bounds: the len is 0 but the index is 18446744073709551615
+/// ```
 ///
 /// which is `0usize - 1`. Observed on a ferrosa node whose raft thread died on
 /// it, leaving the process alive and serving reads with no cluster schema -- a
@@ -2107,6 +2226,8 @@ mod log_read_shortfall_tests {
     /// changed to reject inverted ranges, this test fails loudly rather than
     /// leaving the guard above as silently dead code.
     #[test]
+    // The inverted range is the point of the test, not a bug in it.
+    #[allow(clippy::reversed_empty_ranges)]
     fn check_range_matches_entries_lets_an_inverted_range_through() {
         let entries: Vec<<UTConfig as crate::RaftTypeConfig>::Entry> = vec![];
 

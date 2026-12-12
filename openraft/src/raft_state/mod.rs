@@ -32,6 +32,7 @@ mod tests {
     mod accepted_test;
     mod forward_to_leader_test;
     mod is_initialized_test;
+    mod last_log_index_test;
     mod log_state_reader_test;
     mod update_committed_test;
     mod validate_test;
@@ -82,6 +83,17 @@ where
     /// The state of a Raft node, such as Leader or Follower.
     pub server_state: ServerState,
 
+    /// This node has voluntarily resigned the leadership of `vote`.
+    ///
+    /// This is the openraft form of etcd's `becomeFollower(term, None)`: the term and the
+    /// persisted vote are left untouched — bumping the term here would defeat PreVote — but the
+    /// node stops acting as the leader of that vote until the vote changes.
+    ///
+    /// Set by the CheckQuorum step-down path (ADR-012 W3.7), cleared by
+    /// [`VoteHandler::update_vote`](crate::engine::handler::vote_handler) when `vote` is replaced
+    /// by a greater one.
+    pub(crate) leader_resigned: bool,
+
     pub(crate) accepted: Accepted<NID>,
 
     pub(crate) io_state: IOState<NID>,
@@ -108,6 +120,7 @@ where
             membership_state: MembershipState::default(),
             snapshot_meta: SnapshotMeta::default(),
             server_state: ServerState::default(),
+            leader_resigned: false,
             accepted: Accepted::default(),
             io_state: IOState::default(),
             purge_upto: None,
@@ -212,6 +225,18 @@ where
     /// Get a reference to the current vote.
     pub fn vote_ref(&self) -> &Vote<NID> {
         self.vote.deref()
+    }
+
+    /// Index of the last log entry this node holds, whether or not it is flushed yet.
+    ///
+    /// The core appends a client write to its log state when it takes the write from the API
+    /// channel, before it handles any API message queued after it. So in
+    /// [`Raft::with_raft_state`](crate::Raft::with_raft_state) called after
+    /// [`Raft::client_write_ff`](crate::Raft::client_write_ff), on a leader, this is at least the
+    /// index of that write, and `committed >= last_log_index()` proves the write is committed even
+    /// though it is not applied yet.
+    pub fn last_log_index(&self) -> Option<u64> {
+        self.log_ids.last().map(|log_id| log_id.index)
     }
 
     /// Return the last updated time of the vote.
@@ -385,7 +410,7 @@ where
         #[allow(clippy::collapsible_else_if)]
         if self.is_leader(id) {
             ServerState::Leader
-        } else if self.is_leading(id) {
+        } else if self.is_leading(id) && !self.leader_resigned {
             ServerState::Candidate
         } else {
             if self.is_voter(id) {
@@ -413,14 +438,16 @@ where
 
     /// The node is leader
     ///
-    /// Leadership is granted by a quorum and the vote is committed.
+    /// Leadership is granted by a quorum, the vote is committed, and this node has not voluntarily
+    /// resigned that leadership (e.g. CheckQuorum step-down at the same term, see
+    /// [`Self::leader_resigned`]).
     ///
     /// Note that in Openraft Leader does not have to be a voter. See [Determine Server State][] for
     /// more details about determining the server state.
     ///
     /// [Determine Server State]: crate::docs::data::vote#vote-and-membership-define-the-server-state
     pub(crate) fn is_leader(&self, id: &NID) -> bool {
-        self.is_leading(id) && self.vote.is_committed()
+        self.is_leading(id) && self.vote.is_committed() && !self.leader_resigned
     }
 
     /// Create a Leader using the state of the local `Acceptor`: `Engine.state`.
@@ -447,7 +474,9 @@ where
     pub(crate) fn forward_to_leader(&self) -> ForwardToLeader<NID, N> {
         let vote = self.vote_ref();
 
-        if vote.is_committed() {
+        // A resigned leader knows of no leader: do not send a client back to a node that has
+        // already given up the role.
+        if vote.is_committed() && !self.leader_resigned {
             // Safe unwrap(): vote that is committed has to already have voted for some node.
             let id = vote.leader_id().voted_for().unwrap();
 
