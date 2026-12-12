@@ -6,7 +6,8 @@ mod callback;
 mod helper;
 mod log_store_ext;
 mod snapshot_signature;
-mod v2;
+// `pub(crate)` so `testing::SlowVoteFlush` can implement `v2::sealed::Sealed`.
+pub(crate) mod v2;
 
 use std::fmt;
 use std::fmt::Debug;

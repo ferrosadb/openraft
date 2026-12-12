@@ -1,10 +1,12 @@
 //! Testing utilities for OpenRaft.
 
+mod slow_vote_flush;
 mod store_builder;
 mod suite;
 
 use std::collections::BTreeSet;
 
+pub use slow_vote_flush::SlowVoteFlush;
 pub use store_builder::StoreBuilder;
 pub use suite::Suite;
 
