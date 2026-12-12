@@ -1,11 +1,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyerror::AnyError;
 use anyhow::Result;
 use maplit::btreeset;
+use openraft::error::RPCError;
+use openraft::error::Unreachable;
+use openraft::raft::AppendEntriesRequest;
 use openraft::CommittedLeaderId;
 use openraft::Config;
 use openraft::LogId;
+use openraft::RPCTypes;
 use openraft::ServerState;
 use openraft::SnapshotPolicy;
 
@@ -85,6 +90,33 @@ async fn snapshot_chunk_size() -> Result<()> {
 
     tracing::info!(log_index, "--- add learner to receive snapshot and logs");
     {
+        // The learner's snapshot must include the add-learner entry, so the
+        // learner must first hear of that entry together with its commit.
+        // The leader counts its own entry toward the commit only once the
+        // entry is flushed, and the flush runs off the Raft core loop (ferrosa
+        // fork). So the stream to the new learner can send the entry before
+        // the leader has committed it: the learner then applies 0..=9 alone,
+        // the policy builds a snapshot at 9, and with one log since then it
+        // never builds one at 10. Before the fork the leader blocked its core
+        // loop on the flush, which made this order hold by accident. Hold
+        // back any append to the learner that carries an uncommitted entry,
+        // so the order is fixed by the test, not by the leader's disk.
+        router.set_rpc_pre_hook(RPCTypes::AppendEntries, |_router, req, _id, target| {
+            let req: AppendEntriesRequest<_> = req.try_into().unwrap();
+            let last = req.entries.last().map(|e| e.log_id.index);
+            let committed = req.leader_commit.map(|c| c.index);
+            if target == 1 && last.is_some() && last > committed {
+                tracing::info!(
+                    ?last,
+                    ?committed,
+                    "hold back an append that carries an uncommitted entry"
+                );
+                let any_err = AnyError::error("entry not yet committed by the leader");
+                return Err(RPCError::Unreachable(Unreachable::new(&any_err)));
+            }
+            Ok(())
+        });
+
         router.new_raft_node(1).await;
         router.add_learner(0, 1).await.expect("failed to add new node as learner");
         log_index += 1;
