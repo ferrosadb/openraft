@@ -32,6 +32,7 @@ mod tests {
     mod accepted_test;
     mod forward_to_leader_test;
     mod is_initialized_test;
+    mod last_log_index_test;
     mod log_state_reader_test;
     mod update_committed_test;
     mod validate_test;
@@ -224,6 +225,18 @@ where
     /// Get a reference to the current vote.
     pub fn vote_ref(&self) -> &Vote<NID> {
         self.vote.deref()
+    }
+
+    /// Index of the last log entry this node holds, whether or not it is flushed yet.
+    ///
+    /// The core appends a client write to its log state when it takes the write from the API
+    /// channel, before it handles any API message queued after it. So in
+    /// [`Raft::with_raft_state`](crate::Raft::with_raft_state) called after
+    /// [`Raft::client_write_ff`](crate::Raft::client_write_ff), on a leader, this is at least the
+    /// index of that write, and `committed >= last_log_index()` proves the write is committed even
+    /// though it is not applied yet.
+    pub fn last_log_index(&self) -> Option<u64> {
+        self.log_ids.last().map(|log_id| log_id.index)
     }
 
     /// Return the last updated time of the vote.
