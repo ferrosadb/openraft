@@ -88,6 +88,7 @@ use crate::storage::LogFlushed;
 use crate::storage::RaftLogReaderExt;
 use crate::storage::RaftLogStorage;
 use crate::storage::RaftStateMachine;
+use crate::storage::VoteFlushed;
 use crate::type_config::alias::InstantOf;
 use crate::type_config::alias::ResponderOf;
 use crate::type_config::TypeConfigExt;
@@ -203,6 +204,14 @@ where
     /// so a reply waiting for a slow flush never holds up a heartbeat reply
     /// or any other command behind it (ferrosa fork).
     pub(crate) flush_waiters: std::collections::VecDeque<(LogId<C::NodeId>, Command<C>)>,
+
+    /// Which submitted vote saves are known to be on disk (ferrosa fork).
+    pub(crate) vote_save: crate::core::vote_save::VoteSaveProgress,
+
+    /// Replies held while a vote save is in flight: a reply is decided under
+    /// the node's current vote, so it waits until that vote is on disk
+    /// (ferrosa fork). Released in order once no save is pending.
+    pub(crate) vote_waiters: std::collections::VecDeque<Command<C>>,
 
     /// Channels to send result back to client when logs are applied.
     pub(crate) client_resp_channels: BTreeMap<u64, ResponderOf<C>>,
@@ -865,6 +874,33 @@ where
         Ok(())
     }
 
+    /// Submit a vote save without waiting for it to reach the disk (ferrosa
+    /// fork). It completes as [`Notify::VoteSaved`]; until then every reply is
+    /// held (`vote_waiters`) and the node does not count its own vote.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub(crate) async fn submit_vote_save(&mut self, vote: Vote<C::NodeId>) -> Result<(), StorageError<C::NodeId>> {
+        let seq = self.vote_save.submit();
+        tracing::debug!(seq, vote = display(&vote), "submit_vote_save");
+
+        let (tx, rx) = C::AsyncRuntime::oneshot();
+        self.log_store.save_vote_flushed(&vote, VoteFlushed::new(tx)).await?;
+
+        let tx_notify = self.tx_notify.clone();
+        // False positive lint warning(`non-binding `let` on a future`): https://github.com/rust-lang/rust-clippy/issues/9932
+        #[allow(clippy::let_underscore_future)]
+        let _ = C::spawn(async move {
+            let result = match rx.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(format!("log store dropped the vote save callback: {}", e)),
+            };
+            if tx_notify.send(Notify::VoteSaved { seq, vote, result }).is_err() {
+                tracing::warn!("RaftCore is gone; a vote save result was not delivered");
+            }
+        });
+        Ok(())
+    }
+
     /// Send held replies whose entries are now on disk (ferrosa fork).
     async fn release_flushed(&mut self) -> Result<(), StorageError<C::NodeId>> {
         let waiters = std::mem::take(&mut self.flush_waiters);
@@ -1506,6 +1542,38 @@ where
                 }
             }
 
+            Notify::VoteSaved { seq, vote, result } => {
+                if let Err(e) = result {
+                    tracing::error!(error = e, vote = display(&vote), "raft vote save failed");
+                    return Err(Fatal::from(StorageError::from(StorageIOError::write_vote(
+                        AnyError::error(e),
+                    ))));
+                }
+                if self.vote_save.on_saved(seq) {
+                    self.engine.state.io_state_mut().update_vote(vote.clone());
+                    // The vote counts from when it is durable: restart the
+                    // election timer and lease from now, as a heartbeat would.
+                    if self.engine.state.vote_ref() == &vote {
+                        self.engine.state.vote.touch(C::now());
+                    }
+                    // The node grants itself its vote only now that it is durable.
+                    let _ = self.tx_notify.send(Notify::VoteResponse {
+                        target: self.id.clone(),
+                        // last_log_id is not used when sending VoteRequest to local node
+                        resp: VoteResponse::new(vote.clone(), None, true),
+                        sender_vote: vote,
+                    });
+                }
+                if !self.vote_save.is_pending() {
+                    // Back to the front of the queue, in their original order;
+                    // the main loop runs them next.
+                    let held = std::mem::take(&mut self.vote_waiters);
+                    for cmd in held.into_iter().rev() {
+                        self.engine.output.postpone_command(cmd);
+                    }
+                }
+            }
+
             Notify::Tick { i } => {
                 // check every timer
 
@@ -1685,6 +1753,16 @@ where
 
         if !self.runtime_config.enable_elect.load(Ordering::Relaxed) {
             tracing::debug!("election is disabled");
+            return;
+        }
+
+        // The election timer measures how long this node's durable vote has
+        // gone unanswered (ferrosa fork). While the vote is still on its way
+        // to disk the node has not yet cast it, so the timer does not run: a
+        // disk slower than the election timeout otherwise restarts every
+        // election before any vote in it could count.
+        if self.vote_save.is_pending() {
+            tracing::debug!("a vote save is in flight, the election timer waits for it");
             return;
         }
 
@@ -2077,6 +2155,14 @@ where
     SM: RaftStateMachine<C>,
 {
     async fn run_command(&mut self, cmd: Command<C>) -> Result<Option<Command<C>>, StorageError<C::NodeId>> {
+        // No reply leaves while the vote it was decided under may not be on
+        // disk; it waits aside, so the rest of the queue keeps moving.
+        if self.vote_save.is_pending() && matches!(cmd, Command::Respond { .. }) {
+            tracing::debug!("a vote save is in flight, hold reply: {:?}", cmd);
+            self.vote_waiters.push_back(cmd);
+            return Ok(None);
+        }
+
         let condition = cmd.condition();
         tracing::debug!("condition: {:?}", condition);
 
@@ -2135,15 +2221,9 @@ where
                 self.submit_append(entries, vote, last_log_id).await?;
             }
             Command::SaveVote { vote } => {
-                self.log_store.save_vote(&vote).await?;
-                self.engine.state.io_state_mut().update_vote(vote.clone());
-
-                let _ = self.tx_notify.send(Notify::VoteResponse {
-                    target: self.id.clone(),
-                    // last_log_id is not used when sending VoteRequest to local node
-                    resp: VoteResponse::new(vote.clone(), None, true),
-                    sender_vote: vote,
-                });
+                // The durable vote and the node's own grant follow from
+                // `Notify::VoteSaved`.
+                self.submit_vote_save(vote).await?;
             }
             Command::PurgeLog { upto } => {
                 self.log_store.purge(upto.clone()).await?;

@@ -51,6 +51,15 @@ where C: RaftTypeConfig
         result: Result<(), String>,
     },
 
+    /// A vote save submitted by the core is on disk, or failed (ferrosa
+    /// fork). The core never awaits the save itself.
+    VoteSaved {
+        /// The core's sequence number for this save; see `core::vote_save`.
+        seq: u64,
+        vote: Vote<C::NodeId>,
+        result: Result<(), String>,
+    },
+
     /// A tick event to wake up RaftCore to check timeout etc.
     Tick {
         /// ith tick
@@ -100,6 +109,9 @@ where C: RaftTypeConfig
                 result,
             } => {
                 format!("LogFlushed: epoch {} upto {}: {:?}", epoch, last_log_id, result)
+            }
+            Self::VoteSaved { seq, vote, result } => {
+                format!("VoteSaved: seq {} vote {}: {:?}", seq, vote, result)
             }
             Self::Tick { i } => {
                 format!("Tick {}", i)

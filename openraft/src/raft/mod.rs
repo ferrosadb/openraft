@@ -292,6 +292,8 @@ where C: RaftTypeConfig
             client_resp_channels: BTreeMap::new(),
             log_flush,
             flush_waiters: Default::default(),
+            vote_save: Default::default(),
+            vote_waiters: Default::default(),
 
             replications: Default::default(),
             leader_data: None,

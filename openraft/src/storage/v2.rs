@@ -8,6 +8,7 @@ use openraft_macros::add_async_trait;
 pub use raft_log_storage_ext::RaftLogStorageExt;
 
 use crate::storage::callback::LogFlushed;
+use crate::storage::callback::VoteFlushed;
 use crate::storage::v2::sealed::Sealed;
 use crate::LogId;
 use crate::LogState;
@@ -77,6 +78,30 @@ where C: RaftTypeConfig
     ///
     /// The vote must be persisted on disk before returning.
     async fn save_vote(&mut self, vote: &Vote<C::NodeId>) -> Result<(), StorageError<C::NodeId>>;
+
+    /// Save the vote and call `callback` once it is on disk (ferrosa fork).
+    ///
+    /// Raft calls this, not [`Self::save_vote`], so a store that can report
+    /// durability later keeps the Raft core serving its loop while the disk
+    /// works. Raft holds every reply and does not count its own vote until
+    /// `callback` reports success.
+    ///
+    /// ### To ensure correctness:
+    ///
+    /// - When this method returns, [`Self::read_vote`] must return `vote`.
+    /// - `callback` must be called only once `vote` would survive a crash.
+    ///
+    /// The default saves inline through [`Self::save_vote`] and then calls
+    /// `callback`, which is the behaviour before this method existed.
+    async fn save_vote_flushed(
+        &mut self,
+        vote: &Vote<C::NodeId>,
+        callback: VoteFlushed<C>,
+    ) -> Result<(), StorageError<C::NodeId>> {
+        self.save_vote(vote).await?;
+        callback.vote_io_completed(Ok(()));
+        Ok(())
+    }
 
     /// Return the last saved vote by [`Self::save_vote`].
     async fn read_vote(&mut self) -> Result<Option<Vote<C::NodeId>>, StorageError<C::NodeId>>;

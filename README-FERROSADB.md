@@ -97,10 +97,29 @@ stepped it down. This branch:
   waiting for the follower's fsync (upstream 0.10 has a separate heartbeat
   worker too).
 
-`SaveVote` is still awaited inline: votes change only during elections.
-Behaviour change: a single-voter leader commits after its flush event, so a
-second membership change submitted before that is rejected as "already
-undergoing a configuration change" (as in any multi-voter cluster).
+- saves votes off the core loop too. `RaftLogStorage::save_vote_flushed`
+  (default: the inline `save_vote`, then the callback) reports durability as
+  `Notify::VoteSaved`. While any vote save is in flight every reply is held
+  aside (`vote_waiters`) and released in order once the vote is on disk; the
+  node counts its own vote only on that event (`core::vote_save`). The
+  election timer does not run while the node's own vote save is in flight,
+  and restarts when the current vote becomes durable, so a disk slower than
+  the election timeout no longer restarts every election before any vote in
+  it could count.
+
+Behaviour changes:
+
+- A single-voter leader commits after its flush event, so a second membership
+  change submitted before that is rejected as "already undergoing a
+  configuration change" (as in any multi-voter cluster).
+- A new learner's first AppendEntries can carry entries the leader has not
+  committed yet (the leader counts its own entry only once flushed). Snapshot
+  policies on the learner then see that commit order
+  (`t60_snapshot_chunk_size` fixes the order with a pre-hook).
+- A grant leaves a voter only once its vote is durable, and the candidate waits
+  `election_timeout_min` for it. A vote fsync longer than that makes every
+  election fail, whatever the core does: keep `election_timeout_min` well
+  above the disk's worst vote fsync.
 
 ## Maintenance commitment
 

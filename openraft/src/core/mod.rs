@@ -7,6 +7,7 @@
 pub(crate) mod balancer;
 pub(crate) mod command_state;
 pub(crate) mod log_flush;
+pub(crate) mod vote_save;
 pub(crate) mod notify;
 mod raft_core;
 pub(crate) mod raft_msg;

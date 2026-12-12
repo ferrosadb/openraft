@@ -27,6 +27,7 @@ use crate::node::Node;
 use crate::raft_types::SnapshotId;
 pub use crate::storage::callback::LogApplied;
 pub use crate::storage::callback::LogFlushed;
+pub use crate::storage::callback::VoteFlushed;
 use crate::LogId;
 use crate::MessageSummary;
 use crate::NodeId;

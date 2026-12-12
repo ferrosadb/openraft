@@ -46,6 +46,37 @@ where C: RaftTypeConfig
     }
 }
 
+/// A oneshot callback for a vote reaching the disk (ferrosa fork).
+///
+/// Passed to [`RaftLogStorage::save_vote_flushed`]. Call
+/// [`Self::vote_io_completed`] once the vote is durable, or with the error
+/// that stopped it. Dropping it uncalled is reported to Raft as a failure.
+///
+/// [`RaftLogStorage::save_vote_flushed`]: crate::storage::RaftLogStorage::save_vote_flushed
+pub struct VoteFlushed<C>
+where C: RaftTypeConfig
+{
+    tx: OneshotSenderOf<C, Result<(), io::Error>>,
+}
+
+impl<C> VoteFlushed<C>
+where C: RaftTypeConfig
+{
+    pub(crate) fn new(tx: OneshotSenderOf<C, Result<(), io::Error>>) -> Self {
+        Self { tx }
+    }
+
+    /// Report that the vote is on disk, or the error that stopped it.
+    pub fn vote_io_completed(self, result: Result<(), io::Error>) {
+        if let Err(e) = &result {
+            tracing::error!("vote save failed: {}", e);
+        }
+        if self.tx.send(result).is_err() {
+            tracing::warn!("RaftCore is gone; a vote save result was not delivered");
+        }
+    }
+}
+
 /// A oneshot callback for completion of applying logs to state machine.
 pub struct LogApplied<C>
 where C: RaftTypeConfig
